@@ -49,6 +49,8 @@ a longer reaction time: after a slow scan `watch` rests for up to a minute. On L
 `node_modules`) may exceed the inotify watch limit; you then get a warning and
 only periodic scans for that folder.
 
+To start `watch` automatically at login, see [docs/autostart.md](docs/autostart.md).
+
 ## What gets indexed
 
 - Names of all files; content of `.txt`, `.md` and `.pdf` up to 20 MB.
