@@ -42,8 +42,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
 
 def connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(path)
+    con = sqlite3.connect(path, timeout=30)
     con.row_factory = sqlite3.Row
+    # searching and tagging keep working while `watch` writes
+    con.execute("PRAGMA journal_mode = WAL")
     con.execute("PRAGMA foreign_keys = ON")
     con.create_function("norm", 1, normalize, deterministic=True)
     con.executescript(SCHEMA)

@@ -1,9 +1,17 @@
 import argparse
 import sqlite3
 import sys
+from datetime import datetime
 from pathlib import Path
 
-from . import config, db, library, scanner, search
+from . import config, db, library, priority, scanner, search, watcher
+
+
+def _positive(value: str) -> float:
+    number = float(value)
+    if not 0 < number < float("inf"):
+        raise argparse.ArgumentTypeError("must be a positive number")
+    return number
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -18,6 +26,13 @@ def _parser() -> argparse.ArgumentParser:
     scan = commands.add_parser("scan", help="update the index")
     scan.add_argument("-v", "--verbose", action="store_true", help="print processed files")
 
+    watch = commands.add_parser("watch", help="keep the index up to date until Ctrl+C")
+    watch.add_argument("--interval", type=_positive, default=30,
+                       help="minutes between full scans (default: %(default)s)")
+    watch.add_argument("--delay", type=_positive, default=3,
+                       help="quiet seconds after a change (default: %(default)s)")
+    watch.add_argument("-v", "--verbose", action="store_true", help="print processed files")
+
     find = commands.add_parser("search", help="find files")
     find.add_argument("words", nargs="*")
     find.add_argument("-t", "--tag", action="append", default=[], help="require a tag")
@@ -30,6 +45,19 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _log(message: str) -> None:
+    print(f"{datetime.now():%H:%M:%S} {message}", flush=True)
+
+
+def _warn(message: str) -> None:
+    print(f"warning: {message}", file=sys.stderr, flush=True)
+
+
+def _require_folders(con: sqlite3.Connection) -> None:
+    if not library.list_roots(con):
+        raise library.LibraryError("no folders yet; use: plikownik add FOLDER")
+
+
 def _run(args: argparse.Namespace, con: sqlite3.Connection, db_path: Path) -> int:
     if args.command == "add":
         print(f"added {library.add_root(con, args.folder)}; now run: plikownik scan")
@@ -39,14 +67,22 @@ def _run(args: argparse.Namespace, con: sqlite3.Connection, db_path: Path) -> in
     elif args.command == "roots":
         print("\n".join(library.list_roots(con)) or "no folders yet")
     elif args.command == "scan":
-        if not library.list_roots(con):
-            raise library.LibraryError("no folders yet; use: plikownik add FOLDER")
+        _require_folders(con)
         progress = (lambda path: print(path)) if args.verbose else (lambda path: None)
         stats = scanner.scan(con, db_path, progress)
         for warning in stats.warnings:
-            print(f"warning: {warning}", file=sys.stderr)
-        print(f"added {stats.added}, updated {stats.updated}, moved {stats.moved}, "
-              f"missing {stats.missing}, unchanged {stats.unchanged}")
+            _warn(warning)
+        print(stats.summary())
+    elif args.command == "watch":
+        _require_folders(con)
+        if not priority.lower_priority():
+            _warn("could not lower the process priority")
+        progress = _log if args.verbose else (lambda path: None)
+        _log("watching, press Ctrl+C to stop")
+        try:
+            watcher.watch(con, db_path, args.interval * 60, args.delay, _log, _warn, progress)
+        except KeyboardInterrupt:
+            _log("stopped")
     elif args.command == "search":
         if not args.words and not args.tag:
             raise library.LibraryError("give at least one word or --tag")

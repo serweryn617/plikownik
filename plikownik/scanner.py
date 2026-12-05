@@ -8,6 +8,7 @@ import hashlib
 import os
 import sqlite3
 import stat
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +19,7 @@ from .textnorm import clean_tag, normalize
 # Windows attributes of cloud placeholders; reading them would download the file.
 _CLOUD_ATTRIBUTES = 0x1000 | 0x40000 | 0x400000
 _COMMIT_EVERY = 100
+_COMMIT_SECONDS = 1.0  # let `tag` write while a long scan runs
 _JUNCTION_TAG = 0xA0000003  # Windows directory junction
 
 
@@ -33,7 +35,12 @@ class ScanStats:
     moved: int = 0
     missing: int = 0
     unchanged: int = 0
+    unread: int = 0  # files to retry because reading failed
     warnings: list[str] = field(default_factory=list)
+
+    def summary(self) -> str:
+        return (f"added {self.added}, updated {self.updated}, moved {self.moved}, "
+                f"missing {self.missing}, unchanged {self.unchanged}")
 
 
 @dataclass
@@ -207,6 +214,7 @@ def _index(con: sqlite3.Connection, found: Found, row: sqlite3.Row | None,
         except OSError as exc:
             error = exc.strerror or str(exc)
             stats.warnings.append(f"cannot read {found.path}: {error}")
+            stats.unread += 1
             if row is not None:
                 return False  # keep what we have; the next scan retries
             size = -1  # never matches, so the next scan retries
@@ -255,11 +263,16 @@ def _index(con: sqlite3.Connection, found: Found, row: sqlite3.Row | None,
     return True
 
 
+def database_files(db_path: Path) -> set[str]:
+    """Paths of our own database, which must never be indexed or watched."""
+    database = str(db_path.resolve())
+    return {os.path.normcase(database + s) for s in ("", "-journal", "-wal", "-shm")}
+
+
 def scan(con: sqlite3.Connection, db_path: Path,
          progress: Callable[[str], None] = lambda path: None) -> ScanStats:
     stats = ScanStats()
-    database = str(db_path.resolve())
-    skip = {os.path.normcase(database + s) for s in ("", "-journal", "-wal", "-shm")}
+    skip = database_files(db_path)
 
     found: dict[tuple[int, str], Found] = {}
     unknown: list[tuple[int, str]] = []
@@ -301,7 +314,7 @@ def scan(con: sqlite3.Connection, db_path: Path,
     stats.moved = len(pairs)
     moved_keys = {item.key for _, item in pairs}
 
-    pending = 0
+    pending, last_commit = 0, time.monotonic()
     for key, item in found.items():
         row = rows.get(key)
         if row is not None and _is_unchanged(row, item):
@@ -315,9 +328,9 @@ def scan(con: sqlite3.Connection, db_path: Path,
             else:
                 stats.updated += 1
         pending += 1
-        if pending >= _COMMIT_EVERY:
+        if pending >= _COMMIT_EVERY or time.monotonic() - last_commit >= _COMMIT_SECONDS:
             con.commit()
-            pending = 0
+            pending, last_commit = 0, time.monotonic()
 
     for key, row in rows.items():
         if key not in found and not is_unknown(key) and row["status"] == "present":

@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "plikownik"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local-first file explorer with tags and full-text search"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["pypdfium2>=4", "PyYAML"]
+dependencies = ["pypdfium2>=4", "PyYAML", "watchdog>=4"]
 
 [project.scripts]
 plikownik = "plikownik.cli:main"

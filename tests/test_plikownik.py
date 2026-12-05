@@ -3,11 +3,15 @@ import io
 import os
 import shutil
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from plikownik import cli, config, db, library, scanner, search
+from watchdog import events
+
+from plikownik import cli, config, db, library, scanner, search, watcher
 
 
 def make_pdf(text: str) -> bytes:
@@ -240,6 +244,167 @@ class CliTest(Base):
         self.assertEqual(self.run_cli("add", str(self.root))[0], 2)
         self.assertEqual(self.run_cli("remove", str(self.root))[0], 0)
         self.assertIn("no folders", self.run_cli("roots")[1])
+
+
+class ScheduleTest(unittest.TestCase):
+    def make(self):
+        schedule = watcher.Schedule(delay=3, interval=600, now=0)
+        self.assertTrue(schedule.due(0))  # scan at start
+        schedule.started()
+        schedule.finished(0, 0, False)
+        return schedule
+
+    def test_waits_for_quiet(self):
+        schedule = self.make()
+        schedule.changed(10)
+        schedule.changed(12)
+        self.assertFalse(schedule.due(14))
+        self.assertTrue(schedule.due(15))
+
+    def test_endless_changes_do_not_starve(self):
+        schedule = self.make()
+        for second in range(0, 61):
+            schedule.changed(second)
+        self.assertTrue(schedule.due(60))
+
+    def test_periodic_and_retry(self):
+        schedule = self.make()
+        self.assertFalse(schedule.due(599))
+        self.assertTrue(schedule.due(600))
+        schedule.finished(600, 0, True)
+        self.assertTrue(schedule.due(660))
+        schedule.finished(660, 0, True)
+        self.assertFalse(schedule.due(779))  # the retry delay doubles
+        self.assertTrue(schedule.due(780))
+
+    def test_slow_scans_are_spaced_out(self):
+        schedule = self.make()
+        schedule.finished(100, 5, False)
+        schedule.changed(100)
+        self.assertFalse(schedule.due(149))
+        self.assertTrue(schedule.due(150))
+
+    def test_rest_after_a_very_long_scan_is_limited(self):
+        schedule = self.make()
+        schedule.finished(1000, 600, False)
+        schedule.changed(1000)
+        self.assertTrue(schedule.due(1060))
+
+    def test_change_during_scan_is_kept(self):
+        schedule = self.make()
+        schedule.changed(10)
+        schedule.started()
+        schedule.changed(11)
+        schedule.finished(12, 0, False)
+        self.assertTrue(schedule.due(14))
+
+
+class HandlerTest(Base):
+    def reported(self, event):
+        schedule = mock.Mock()
+        handler = watcher.ChangeHandler(
+            str(self.root), scanner.database_files(self.root / "own.db"), schedule)
+        handler.dispatch(event)
+        return schedule.changed.called
+
+    def test_filtering(self):
+        def path(name):
+            return str(self.root / name)
+
+        self.assertTrue(self.reported(events.FileModifiedEvent(path("a.txt"))))
+        self.assertTrue(self.reported(events.FileMovedEvent(path("a.tmp"), path("a.txt"))))
+        self.assertTrue(self.reported(events.DirMovedEvent(path("x"), path("y"))))
+        for event in (events.FileModifiedEvent(path("node_modules/a.txt")),
+                      events.FileCreatedEvent(path(".env")),
+                      events.FileModifiedEvent(path("own.db-wal")),
+                      events.DirModifiedEvent(path("sub")),
+                      events.FileOpenedEvent(path("a.txt")),
+                      events.FileClosedNoWriteEvent(path("a.txt"))):
+            self.assertFalse(self.reported(event), event)
+
+
+class IgnoreFileTest(Base):
+    def test_reading_the_ignore_file_does_not_trigger_a_scan(self):
+        path = self.write(config.IGNORE_FILE, "*.log\n")
+        schedule = mock.Mock()
+        handler = watcher.ChangeHandler(str(self.root), set(), schedule)
+        event = events.FileModifiedEvent(str(path))
+        handler.dispatch(event)
+        self.assertFalse(schedule.changed.called)
+        os.utime(path, ns=(1, 1))
+        handler.dispatch(event)
+        self.assertTrue(schedule.changed.called)
+
+
+class WatchesTest(Base):
+    def test_recreated_and_removed_folders(self):
+        schedule, observer = mock.Mock(), watcher.Observer()
+        observer.start()
+        self.addCleanup(observer.join)
+        self.addCleanup(observer.stop)
+        watches = watcher.Watches(observer, set(), schedule, self.fail)
+        roots = [str(self.root)]
+        watches.sync(roots)
+        self.root.rmdir()
+        watches.sync(roots)
+        self.assertEqual(watches.active, {})
+        self.root.mkdir()
+        watches.sync(roots)
+        time.sleep(0.5)
+        schedule.reset_mock()
+        self.write("a.txt", "alpha")
+        deadline = time.monotonic() + 10
+        while not schedule.changed.called and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(schedule.changed.called)
+        watches.sync([])
+        self.assertEqual(watches.active, {})
+
+
+class WatchTest(Base):
+    def wait_for(self, condition):
+        deadline = time.monotonic() + 15
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "timed out")
+            time.sleep(0.05)
+
+    def test_picks_up_changes_without_looping(self):
+        self.write("start.txt", "initial")
+        stop, scans = threading.Event(), []
+        real_scan = scanner.scan
+
+        def counting_scan(*args):
+            stats = real_scan(*args)
+            scans.append(stats)
+            return stats
+
+        def run():
+            con = db.connect(self.db_path)  # SQLite connections are per thread
+            try:
+                watcher.watch(con, self.db_path, 3600, 0.2, lambda m: None,
+                              lambda m: None, stop=stop)
+            finally:
+                con.close()
+
+        with mock.patch.object(scanner, "scan", counting_scan):
+            thread = threading.Thread(target=run)
+            thread.start()
+            try:
+                self.wait_for(lambda: self.found("initial") == ["start.txt"])
+                path = self.write("sub/new.txt", "fresh content")
+                self.wait_for(lambda: self.found("fresh") == ["sub/new.txt"])
+                self.tag("sub/new.txt", "keep")  # writing while watching
+                path.rename(self.root / "moved.txt")
+                self.wait_for(lambda: self.found("fresh") == ["moved.txt"])
+                self.assertEqual(self.tags("moved.txt"), ["keep"])
+                time.sleep(1.5)
+                count = len(scans)
+                time.sleep(1.5)
+                self.assertEqual(len(scans), count, "scans keep triggering themselves")
+            finally:
+                stop.set()
+                thread.join(timeout=15)
+        self.assertFalse(thread.is_alive())
 
 
 if __name__ == "__main__":
