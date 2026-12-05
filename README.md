@@ -6,28 +6,26 @@ Local-first file explorer for Windows and Linux. Indexes text, Markdown and PDF 
 
 ## Install
 
-Requires Python 3.10+ with SQLite 3.34+.
+Requires [uv](https://docs.astral.sh/uv/) and Python 3.10+ with SQLite 3.34+.
 
 ```sh
-python -m venv .venv
-. .venv/bin/activate            # Windows PowerShell: .venv\Scripts\Activate.ps1
-pip install -e .
+uv sync                         # creates .venv and installs dependencies
 ```
 
 ## Use
 
 ```sh
-plikownik add ~/Documents
-plikownik scan                  # run again after files change; -v lists them
-plikownik search lacze          # also finds "łącze"
-plikownik tag notes/router.md network home
-plikownik search --tag network
-plikownik tag notes/router.md -r home
-plikownik roots
-plikownik remove ~/Documents    # forgets the folder and its tags
+uv run plikownik add ~/Documents
+uv run plikownik scan           # run again after files change; -v lists them
+uv run plikownik search lacze   # also finds "łącze"
+uv run plikownik tag notes/router.md network home
+uv run plikownik search --tag network
+uv run plikownik tag notes/router.md -r home
+uv run plikownik roots
+uv run plikownik remove ~/Documents    # forgets the folder and its tags
 ```
 
-`python -m plikownik` works too. The index is stored in
+`uv run python -m plikownik` works too. The index is stored in
 `%LOCALAPPDATA%\plikownik\index.db` on Windows and
 `~/.local/share/plikownik/index.db` on Linux. Use `--db FILE` (before the
 command) or `PLIKOWNIK_DB` to choose another file. The index holds the text of
@@ -55,5 +53,5 @@ marked as missing and get their tags back if they reappear at the same path.
 ## Tests
 
 ```sh
-python -m unittest -v
+uv run python -m unittest -v
 ```
