@@ -48,8 +48,9 @@ private/
 archive/old/*
 ```
 
-Moved and renamed files keep their tags. Deleted files are marked as missing and
-get their tags back if they reappear at the same path.
+Moved and renamed files keep their tags. The exception: a file that was both
+renamed and edited between two scans is treated as a new one. Deleted files are
+marked as missing and get their tags back if they reappear at the same path.
 
 ## Tests
 
